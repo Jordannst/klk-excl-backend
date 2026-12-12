@@ -9,7 +9,7 @@ import {
   LOCKOUT_CONFIG,
   TokenPayload,
 } from '../utils/auth';
-import { loginRateLimiter } from '../middleware/rateLimit';
+import { loginRateLimiter, resetPasswordRateLimiter } from '../middleware/rateLimit';
 
 const router = Router();
 
@@ -43,6 +43,7 @@ router.post('/login', loginRateLimiter, async (req: Request, res: Response) => {
       res.status(423).json({
         error: `Account is locked. Try again in ${remainingMinutes} minutes.`,
         lockedUntil: user.lockedUntil,
+        attemptsRemaining: 0,
       });
       return;
     }
@@ -51,34 +52,27 @@ router.post('/login', loginRateLimiter, async (req: Request, res: Response) => {
     const isValidPassword = await verifyPassword(password, user.password);
 
     if (!isValidPassword) {
-      // Increment failed attempts
-      const newFailedAttempts = user.failedAttempts + 1;
-      const updateData: { failedAttempts: number; lockedUntil?: Date } = {
-        failedAttempts: newFailedAttempts,
-      };
-
-      // Lock account if max attempts reached
-      if (newFailedAttempts >= LOCKOUT_CONFIG.maxAttempts) {
-        updateData.lockedUntil = new Date(Date.now() + LOCKOUT_CONFIG.lockoutDuration);
-        await prisma.user.update({
-          where: { id: user.id },
-          data: updateData,
-        });
+      // An expired lock starts a new set of attempts.
+      const failedAttempts = user.lockedUntil ? 1 : user.failedAttempts + 1;
+      const lockedUntil = failedAttempts >= LOCKOUT_CONFIG.maxAttempts
+        ? new Date(Date.now() + LOCKOUT_CONFIG.lockoutDuration)
+        : null;
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { failedAttempts, lockedUntil },
+      });
+      if (lockedUntil) {
         res.status(423).json({
-          error: `Account locked due to too many failed attempts. Try again in 30 minutes.`,
+          error: 'Account locked due to too many failed attempts.',
+          lockedUntil,
           attemptsRemaining: 0,
         });
         return;
       }
 
-      await prisma.user.update({
-        where: { id: user.id },
-        data: updateData,
-      });
-
       res.status(401).json({
         error: 'Invalid username or password',
-        attemptsRemaining: LOCKOUT_CONFIG.maxAttempts - newFailedAttempts,
+        attemptsRemaining: LOCKOUT_CONFIG.maxAttempts - failedAttempts,
       });
       return;
     }
@@ -267,17 +261,23 @@ router.get('/me', async (req: Request, res: Response) => {
  * POST /api/auth/reset-password
  * Reset password using secret key
  */
-router.post('/reset-password', async (req: Request, res: Response) => {
+router.post('/reset-password', resetPasswordRateLimiter, async (req: Request, res: Response) => {
   try {
-    const { secretKey, newPassword } = req.body;
+    const { secretKey, newPassword, confirmed } = req.body ?? {};
+
+    // Older clients submitted a placeholder password before confirmation.
+    if (confirmed !== true) {
+      res.status(400).json({ error: 'Password reset confirmation is required' });
+      return;
+    }
 
     // Validate input
-    if (!secretKey) {
+    if (typeof secretKey !== 'string' || !secretKey) {
       res.status(400).json({ error: 'Secret key is required' });
       return;
     }
 
-    if (!newPassword) {
+    if (typeof newPassword !== 'string' || !newPassword) {
       res.status(400).json({ error: 'New password is required' });
       return;
     }
@@ -303,9 +303,9 @@ router.post('/reset-password', async (req: Request, res: Response) => {
       return;
     }
 
-    // Find admin user (first user or username 'admin')
-    const user = await prisma.user.findFirst({
-      where: { username: 'admin' },
+    const user = await prisma.user.findUnique({
+      where: { username: process.env.ADMIN_USERNAME || 'admin' },
+      select: { id: true, username: true },
     });
 
     if (!user) {
@@ -325,8 +325,6 @@ router.post('/reset-password', async (req: Request, res: Response) => {
         lockedUntil: null,
       },
     });
-
-    console.log(`Password reset for user: ${user.username}`);
 
     res.json({
       message: 'Password reset successful',

@@ -1,5 +1,6 @@
 import assert from 'assert';
 import express from 'express';
+import { checkInvoiceWrites } from './invoice-writes.check';
 import { invoiceDateModes, toPrismaInvoiceDateMode } from '../lib/invoice-date-mode';
 
 async function main() {
@@ -36,6 +37,7 @@ async function main() {
     const active = await prisma.invoice.create({
       data: {
         title: `chk-active-${stamp}`,
+        count: 1,
         transactions: {
           create: [{ pengirim: 'CHK', penerima: 'CHK', coly: 1, berat: 1, min: 1, tarif: 0, total: 0, noResi: resiActive }],
         },
@@ -106,6 +108,7 @@ async function main() {
     const updated = await prisma.invoice.findUniqueOrThrow({ where: { id: active.id } });
     assert.equal(updated.count, active.count + 1);
     assert.equal(updated.total, active.total + 23);
+    await checkInvoiceWrites(prisma, `http://127.0.0.1:${port}/api`, invoiceIds);
 
     console.log('transaksi-search and invoice date mode checks passed');
   } finally {
