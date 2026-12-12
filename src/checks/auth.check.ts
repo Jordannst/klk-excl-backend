@@ -1,6 +1,43 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import type { Request, Response } from 'express';
+import { once } from 'node:events';
+import express, { type Request, type Response } from 'express';
+import { loginRateLimiter, resetPasswordRateLimiter } from '../middleware/rateLimit';
+
+async function checkAuthRateLimits() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.post('/reset-password', resetPasswordRateLimiter, (_req, res) => res.sendStatus(204));
+  app.post('/login', loginRateLimiter, (_req, res) => res.sendStatus(204));
+  const server = app.listen(0, '127.0.0.1');
+  try {
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const post = (forwardedFor: string, path = '/reset-password') =>
+      fetch(`http://127.0.0.1:${address.port}${path}`, {
+        method: 'POST', headers: { 'X-Forwarded-For': forwardedFor },
+      });
+
+    // Only the last hop is trusted. Neither a changing prefix nor the source port changes the peer.
+    const statuses = [];
+    for (let i = 1; i <= 6; i++) {
+      const response = await post(`192.0.2.${i}, 198.51.100.7:${40000 + i}`);
+      statuses.push(response.status);
+    }
+    assert.deepEqual(statuses, [204, 204, 204, 204, 204, 429]);
+    assert.equal((await post('198.51.100.8:40006')).status, 204);
+    assert.equal((await post('198.51.100.7:41001', '/login')).headers.get('RateLimit-Remaining'), '19');
+    assert.equal((await post('198.51.100.7:41002', '/login')).headers.get('RateLimit-Remaining'), '18');
+    assert.equal((await post('::1')).headers.get('RateLimit-Remaining'), '4');
+    assert.equal((await post('[::1]:42000')).headers.get('RateLimit-Remaining'), '3');
+    assert.equal((await post('2001:db8::1')).headers.get('RateLimit-Remaining'), '4');
+    assert.equal((await post('2001:db8::2')).headers.get('RateLimit-Remaining'), '3');
+    console.log('Auth rate limit checks passed', statuses);
+  } finally {
+    server.close();
+  }
+}
 
 async function main() {
   process.env.NODE_ENV = 'test';
@@ -85,6 +122,7 @@ async function main() {
   assert.equal(expired.attemptsRemaining, LOCKOUT_CONFIG.maxAttempts - 1);
   assert.equal(user.lockedUntil, null);
   console.log('Password reset and lockout checks passed');
+  await checkAuthRateLimits();
 }
 
 main().catch(error => {
