@@ -1,115 +1,20 @@
-import { Prisma, InvoiceDateMode as PrismaInvoiceDateMode } from '../generated/prisma/client';
+import { Prisma } from '../generated/prisma/client';
 import { Router, Request, Response } from 'express';
-import {
-  fromPrismaInvoiceDateMode,
-  normalizeInvoiceDateMode,
-  normalizeTransactionDate,
-  toPrismaInvoiceDateMode,
-} from '../lib/invoice-date-mode';
+import { normalizeInvoiceDateMode, toPrismaInvoiceDateMode } from '../lib/invoice-date-mode';
 import { prisma } from '../lib/prisma';
 import { hasDuplicateNoResiInRequest } from '../lib/no-resi';
+import {
+  checkVersion, detailInclude, integer, invoiceDetail, lockInvoice, parseDate, parseRow,
+  requiredText, write, WriteError,
+} from '../lib/invoice-writes';
 export { hasDuplicateNoResiInRequest };
 
 const router = Router();
 
-function parseRequiredInt(value: unknown, fieldName: string): number {
-  if (value === null || value === undefined) {
-    throw new Error(`${fieldName} must be a valid integer`);
-  }
-
-  if (typeof value === 'string' && value.trim() === '') {
-    throw new Error(`${fieldName} must be a valid integer`);
-  }
-
-  const parsed = Number(value);
-
-  if (!Number.isInteger(parsed)) {
-    throw new Error(`${fieldName} must be a valid integer`);
-  }
-
-  return parsed;
-}
-
-function parseRequiredNonNegativeInt(value: unknown, fieldName: string): number {
-  const parsed = parseRequiredInt(value, fieldName);
-
-  if (parsed < 0) {
-    throw new Error(`${fieldName} must be greater than or equal to 0`);
-  }
-
-  return parsed;
-}
-
-function parseRequiredPositiveInt(value: unknown, fieldName: string): number {
-  const parsed = parseRequiredInt(value, fieldName);
-
-  if (parsed <= 0) {
-    throw new Error(`${fieldName} must be greater than 0`);
-  }
-
-  return parsed;
-}
-
-function parseDateQueryParam(value: string, fieldName: string): Date {
-  const parsed = new Date(value);
-
-  if (Number.isNaN(parsed.getTime())) {
-    throw new Error(`${fieldName} must be a valid date`);
-  }
-
-  return parsed;
-}
-
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.trim() !== '';
-}
-
-function parseMinValue(value: unknown): number {
-  if (value === undefined || value === null || value === '') {
-    return 0;
-  }
-
-  return parseRequiredNonNegativeInt(value, 'min');
-}
-
-function parseOptionalBoolean(value: unknown, fieldName: string): boolean | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-
-  if (typeof value !== 'boolean') {
-    throw new Error(`${fieldName} must be a boolean`);
-  }
-
-  return value;
-}
-
-function parseBooleanWithDefault(value: unknown, fieldName: string, defaultValue: boolean): boolean {
-  const parsed = parseOptionalBoolean(value, fieldName);
-  return parsed ?? defaultValue;
-}
-
-function toInvoiceResponse(invoice: {
-  id: number;
-  title: string;
-  createdAt: Date;
-  total: number;
-  dateMode: PrismaInvoiceDateMode;
-  showKeteranganColumn: boolean;
-  printSettings?: unknown;
-  transactions: Array<unknown>;
-}) {
-  return {
-    id: invoice.id,
-    title: invoice.title,
-    createdAt: invoice.createdAt,
-    total: invoice.total,
-    count: invoice.transactions.length,
-    dateMode: fromPrismaInvoiceDateMode(invoice.dateMode),
-    showKeteranganColumn: invoice.showKeteranganColumn,
-    printSettings: invoice.printSettings ?? null,
-    transactions: invoice.transactions,
-  };
+// Invoice history filters are calendar dates in WITA, regardless of the server timezone.
+function startOfDay(value: string) {
+  const day = parseDate(value, 'enabled')!;
+  return new Date(day.getTime() - 8 * 60 * 60 * 1000);
 }
 
 function toInvoiceListResponse(invoice: {
@@ -130,14 +35,6 @@ function toInvoiceListResponse(invoice: {
   };
 }
 
-function hasKeteranganColumnField(value: unknown): value is { showKeteranganColumn?: unknown } {
-  return typeof value === 'object' && value !== null && 'showKeteranganColumn' in value;
-}
-
-function hasDateModeField(value: unknown): value is { dateMode?: unknown } {
-  return typeof value === 'object' && value !== null && 'dateMode' in value;
-}
-
 // GET /api/invoice - List all invoices (newest first) with pagination, search, and date filter
 router.get('/', async (req: Request, res: Response) => {
   try {
@@ -156,7 +53,7 @@ router.get('/', async (req: Request, res: Response) => {
     // Build where clause
     interface WhereClause {
       title?: { contains: string; mode: 'insensitive' };
-      createdAt?: { gte?: Date; lte?: Date };
+      createdAt?: { gte?: Date; lt?: Date };
       deletedAt?: null | { not: null };
     }
     const where: WhereClause = {
@@ -176,12 +73,10 @@ router.get('/', async (req: Request, res: Response) => {
       where.createdAt = {};
       try {
         if (startDate) {
-          where.createdAt.gte = parseDateQueryParam(startDate, 'startDate');
+          where.createdAt.gte = startOfDay(startDate);
         }
         if (endDate) {
-          const end = parseDateQueryParam(endDate, 'endDate');
-          end.setHours(23, 59, 59, 999);
-          where.createdAt.lte = end;
+          where.createdAt.lt = new Date(startOfDay(endDate).getTime() + 86_400_000);
         }
       } catch (error) {
         res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid date filter' });
@@ -239,11 +134,7 @@ router.get('/:id', async (req: Request, res: Response) => {
 
     const invoice = await prisma.invoice.findUnique({
       where: { id: invoiceId },
-      include: {
-        transactions: {
-          orderBy: { id: 'asc' },
-        },
-      },
+      include: detailInclude,
     });
 
     // Check if invoice exists and is not soft-deleted
@@ -252,318 +143,131 @@ router.get('/:id', async (req: Request, res: Response) => {
       return;
     }
 
-    res.json(toInvoiceResponse(invoice));
+    res.json(invoiceDetail(invoice));
   } catch (error) {
     console.error('Error fetching invoice:', error);
     res.status(500).json({ error: 'Failed to fetch invoice' });
   }
 });
 
-// POST /api/invoice - Create invoice with batch transactions
-router.post('/', async (req: Request, res: Response) => {
+function modeForWrite(value: unknown) {
   try {
-    const { title, transactions } = req.body;
+    return toPrismaInvoiceDateMode(normalizeInvoiceDateMode(value));
+  } catch {
+    throw new WriteError('Mode tanggal tidak valid.');
+  }
+}
 
-    let showKeteranganColumn: boolean;
+function columnSetting(value: unknown) {
+  if (typeof value !== 'boolean') throw new WriteError('Pengaturan kolom Ket tidak valid.');
+  return value;
+}
+
+function parseBatch(body: Request['body']) {
+  const title = requiredText(body?.title, 'Judul');
+  const dateMode = modeForWrite(body.dateMode);
+  const showKeteranganColumn = columnSetting(body.showKeteranganColumn ?? true);
+  const input: unknown[] = body.transactions;
+  if (!Array.isArray(input) || input.length === 0) throw new WriteError('Tambahkan minimal satu transaksi.');
+  const mode = normalizeInvoiceDateMode(body.dateMode);
+  const transactions = input.map((item, index) => {
     try {
-      showKeteranganColumn = parseBooleanWithDefault(req.body.showKeteranganColumn, 'showKeteranganColumn', true);
+      return parseRow(item as Record<string, unknown>, mode, 0);
     } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid showKeteranganColumn value' });
-      return;
+      if (error instanceof WriteError) throw new WriteError(`Baris ${index + 1}: ${error.message}`);
+      throw error;
     }
-
-    // Validate title
-    if (!title || typeof title !== 'string' || title.trim() === '') {
-      res.status(400).json({ error: 'Title is required' });
-      return;
-    }
-
-    let dateMode: ReturnType<typeof normalizeInvoiceDateMode>;
-    try {
-      dateMode = normalizeInvoiceDateMode(req.body.dateMode);
-    } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid invoice date mode' });
-      return;
-    }
-
-    // Validate transactions array
-    if (!transactions || !Array.isArray(transactions) || transactions.length === 0) {
-      res.status(400).json({ error: 'At least one transaction is required' });
-      return;
-    }
-
-    type InvoiceTransactionInput = {
-      tanggal?: string | null;
-      pengirim: string;
-      penerima: string;
-      coly: number;
-      berat: number;
-      min: number;
-      tarif: number;
-      total: number;
-      noResi: string;
-      keterangan?: string | null;
-    };
-
-    const parsedTransactions: Array<{
-      tanggal: Date | null;
-      pengirim: string;
-      penerima: string;
-      coly: number;
-      berat: number;
-      min: number;
-      tarif: number;
-      total: number;
-      noResi: string;
-      keterangan: string | null;
-    }> = [];
-
-    // Validate each transaction
-    for (const transaction of transactions as InvoiceTransactionInput[]) {
-      if (!transaction.noResi || typeof transaction.noResi !== 'string' || transaction.noResi.trim() === '') {
-        res.status(400).json({ error: 'Each transaction must have a valid noResi' });
-        return;
-      }
-
-      if (!isNonEmptyString(transaction.pengirim) || !isNonEmptyString(transaction.penerima)) {
-        res.status(400).json({ error: 'Missing required fields: pengirim, penerima' });
-        return;
-      }
-
-      let normalizedTanggal: Date | null;
-      try {
-        normalizedTanggal = normalizeTransactionDate(transaction.tanggal, dateMode);
-      } catch (error) {
-        res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid tanggal value' });
-        return;
-      }
-
-      let parsedColy: number;
-      let parsedBerat: number;
-      let parsedMin: number;
-      let parsedTarif: number;
-      let parsedTotal: number;
-
-      try {
-        parsedColy = parseRequiredPositiveInt(transaction.coly, 'coly');
-        parsedBerat = parseRequiredPositiveInt(transaction.berat, 'berat');
-        parsedMin = parseMinValue(transaction.min);
-        parsedTarif = transaction.tarif === undefined || transaction.tarif === null
-          ? 0
-          : parseRequiredNonNegativeInt(transaction.tarif, 'tarif');
-        parsedTotal = parseRequiredNonNegativeInt(transaction.total, 'total');
-      } catch (error) {
-        res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid numeric transaction value' });
-        return;
-      }
-
-      parsedTransactions.push({
-        tanggal: normalizedTanggal,
-        pengirim: transaction.pengirim,
-        penerima: transaction.penerima,
-        coly: parsedColy,
-        berat: parsedBerat,
-        min: parsedMin,
-        tarif: parsedTarif,
-        total: parsedTotal,
-        noResi: transaction.noResi.trim(),
-        keterangan: transaction.keterangan || null,
-      });
-    }
-
-    // Check for duplicate noResi in request
-    const noResiList = parsedTransactions.map((transaction) => transaction.noResi);
-    if (hasDuplicateNoResiInRequest(noResiList)) {
-      res.status(400).json({ error: 'Duplicate noResi found in transactions' });
-      return;
-    }
-
-    // Calculate total
-    const totalAmount = parsedTransactions.reduce((sum, transaction) => sum + transaction.total, 0);
-
-    // Create invoice with transactions in a transaction
-    const invoice = await prisma.invoice.create({
-      data: {
-        title: title.trim(),
-        total: totalAmount,
-        count: parsedTransactions.length,
-        dateMode: toPrismaInvoiceDateMode(dateMode),
-        showKeteranganColumn,
-        transactions: {
-          create: parsedTransactions,
-        },
-      },
-      include: {
-        transactions: true,
-      },
-    });
-
-    res.status(201).json(toInvoiceResponse(invoice));
-  } catch (error) {
-    console.error('Error creating invoice:', error);
-    res.status(500).json({ error: 'Failed to create invoice' });
+  });
+  if (hasDuplicateNoResiInRequest(transactions.map(t => t.noResi))) {
+    throw new WriteError('No STT ganda dalam daftar transaksi.');
   }
-});
+  const total = integer(transactions.reduce((sum, t) => sum + t.total, 0), 'Total invoice');
+  return { title, dateMode, showKeteranganColumn, total, transactions };
+}
 
-// PUT /api/invoice/:id - Update invoice title and date mode
-router.put('/:id', async (req: Request, res: Response) => {
-  try {
-    const { id } = req.params;
-    const { title } = req.body;
-    const invoiceId = parseInt(id, 10);
+router.post('/', (req, res) => write(res, async tx => {
+  const { transactions, ...data } = parseBatch(req.body);
+  const invoice = await tx.invoice.create({
+    data: { ...data, count: transactions.length, transactions: { create: transactions } },
+    include: detailInclude,
+  });
+  return invoiceDetail(invoice);
+}, 201));
 
-    if (isNaN(invoiceId)) {
-      res.status(400).json({ error: 'Invalid invoice ID' });
-      return;
-    }
+async function activeDetail(tx: Prisma.TransactionClient, id: number) {
+  await lockInvoice(tx, id);
+  return tx.invoice.findUniqueOrThrow({ where: { id }, include: detailInclude });
+}
 
-    const hasPrintSettingsField =
-      typeof req.body === 'object' && req.body !== null && 'printSettings' in req.body;
-
-    if (
-      title === undefined &&
-      !hasDateModeField(req.body) &&
-      !hasKeteranganColumnField(req.body) &&
-      !hasPrintSettingsField
-    ) {
-      res.status(400).json({ error: 'At least one updatable field is required' });
-      return;
-    }
-
-    const existingInvoice = await prisma.invoice.findUnique({
-      where: { id: invoiceId },
-      include: {
-        transactions: {
-          select: { tanggal: true },
-        },
-      },
-    });
-
-    if (!existingInvoice || existingInvoice.deletedAt !== null) {
-      res.status(404).json({ error: 'Invoice not found' });
-      return;
-    }
-
-    const updateData: Prisma.InvoiceUpdateInput = {};
-
-    if (title !== undefined) {
-      if (typeof title !== 'string' || title.trim() === '') {
-        res.status(400).json({ error: 'Title is required' });
-        return;
-      }
-
-      updateData.title = title.trim();
-    }
-
-    if (hasDateModeField(req.body)) {
-      let normalizedDateMode: ReturnType<typeof normalizeInvoiceDateMode>;
-      try {
-        normalizedDateMode = normalizeInvoiceDateMode(req.body.dateMode);
-      } catch (error) {
-        res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid invoice date mode' });
-        return;
-      }
-
-      if (
-        normalizedDateMode === 'enabled' &&
-        existingInvoice.transactions.some((transaction) => transaction.tanggal === null)
-      ) {
-        res.status(400).json({
-          error: 'tanggal is required for all transactions when date mode is enabled',
-        });
-        return;
-      }
-
-      updateData.dateMode = toPrismaInvoiceDateMode(normalizedDateMode);
-    }
-
-    if (hasKeteranganColumnField(req.body)) {
-      let normalizedShowKeteranganColumn: boolean | undefined;
-      try {
-        normalizedShowKeteranganColumn = parseOptionalBoolean(req.body.showKeteranganColumn, 'showKeteranganColumn');
-      } catch (error) {
-        res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid showKeteranganColumn value' });
-        return;
-      }
-
-      if (normalizedShowKeteranganColumn !== undefined) {
-        updateData.showKeteranganColumn = normalizedShowKeteranganColumn;
-      }
-    }
-
-    if (hasPrintSettingsField) {
-      const { printSettings } = req.body;
-      if (printSettings === null) {
-        updateData.printSettings = Prisma.DbNull;
-      } else if (typeof printSettings === 'object' && !Array.isArray(printSettings)) {
-        if (JSON.stringify(printSettings).length > 4000) {
-          res.status(400).json({ error: 'printSettings too large' });
-          return;
-        }
-        updateData.printSettings = printSettings as Prisma.InputJsonObject;
-      } else {
-        res.status(400).json({ error: 'printSettings must be an object or null' });
-        return;
-      }
-    }
-
-    const invoice = await prisma.invoice.update({
-      where: { id: invoiceId },
-      data: updateData,
-      include: {
-        transactions: true,
-      },
-    });
-
-    res.json(toInvoiceResponse(invoice));
-  } catch (error) {
-    console.error('Error updating invoice:', error);
-    res.status(500).json({ error: 'Failed to update invoice' });
+// Save metadata and all new rows together. The version also prevents replaying
+// a successful append after a lost response.
+router.post('/:id/append', (req, res) => write(res, async tx => {
+  const id = integer(req.params.id, 'ID invoice', 1);
+  const batch = parseBatch(req.body);
+  const current = await activeDetail(tx, id);
+  checkVersion(req.body.expectedVersion, invoiceDetail(current).version);
+  if (batch.dateMode === 'enabled' && current.transactions.some(row => !row.tanggal)) {
+    throw new WriteError('Lengkapi tanggal transaksi lama di detail invoice terlebih dahulu.');
   }
-});
+  const total = integer(current.transactions.reduce((sum, t) => sum + t.total, batch.total), 'Total invoice');
+  const updated = await tx.invoice.update({
+    where: { id },
+    data: {
+      title: batch.title, dateMode: batch.dateMode, showKeteranganColumn: batch.showKeteranganColumn,
+      total, count: current.transactions.length + batch.transactions.length,
+      transactions: { createMany: { data: batch.transactions } },
+    },
+    include: detailInclude,
+  });
+  return invoiceDetail(updated);
+}));
 
-// DELETE /api/invoice/:id - Soft delete invoice (move to trash)
-router.delete('/:id', async (req: Request, res: Response) => {
-  try {
-    const { id } = req.params;
-    const invoiceId = parseInt(id, 10);
-
-    if (isNaN(invoiceId)) {
-      res.status(400).json({ error: 'Invalid invoice ID' });
-      return;
-    }
-
-    // Check if invoice exists and is not already deleted
-    const existing = await prisma.invoice.findUnique({
-      where: { id: invoiceId },
-    });
-
-    if (!existing) {
-      res.status(404).json({ error: 'Invoice not found' });
-      return;
-    }
-
-    if (existing.deletedAt !== null) {
-      res.status(400).json({ error: 'Invoice is already in trash' });
-      return;
-    }
-
-    // Soft delete: set deletedAt timestamp
-    await prisma.invoice.update({
-      where: { id: invoiceId },
-      data: { deletedAt: new Date() },
-    });
-
-    res.json({ message: 'Invoice moved to trash successfully' });
-  } catch (error) {
-    console.error('Error soft deleting invoice:', error);
-    res.status(500).json({ error: 'Failed to delete invoice' });
+router.put('/:id', (req, res) => write(res, async tx => {
+  const id = integer(req.params.id, 'ID invoice', 1);
+  const current = await activeDetail(tx, id);
+  const { title, dateMode, showKeteranganColumn, printSettings, transactionDates, expectedVersion } = req.body ?? {};
+  const data: Prisma.InvoiceUpdateInput = {};
+  if (expectedVersion !== undefined || transactionDates !== undefined) {
+    checkVersion(expectedVersion, invoiceDetail(current).version);
   }
-});
+  if (title !== undefined) data.title = requiredText(title, 'Judul');
+  if (showKeteranganColumn !== undefined) data.showKeteranganColumn = columnSetting(showKeteranganColumn);
+  if (printSettings !== undefined) {
+    if (printSettings === null) data.printSettings = Prisma.DbNull;
+    else {
+      if (typeof printSettings !== 'object' || Array.isArray(printSettings) || JSON.stringify(printSettings).length > 4000) {
+        throw new WriteError('Pengaturan cetak tidak valid atau terlalu besar.');
+      }
+      data.printSettings = printSettings;
+    }
+  }
+  if (dateMode !== undefined) data.dateMode = modeForWrite(dateMode);
+  if (transactionDates !== undefined && (data.dateMode !== 'enabled' || !Array.isArray(transactionDates))) {
+    throw new WriteError('Tanggal tambahan hanya berlaku saat mengaktifkan kolom tanggal.');
+  }
+  if (data.dateMode === 'enabled') {
+    const missing = new Set(current.transactions.filter(t => !t.tanggal).map(t => t.id));
+    const updates = [];
+    for (const entry of transactionDates ?? []) {
+      if (!missing.delete(entry?.id)) throw new WriteError('Daftar tanggal tidak sesuai dengan invoice.');
+      updates.push({ id: entry.id as number, tanggal: parseDate(entry.tanggal, 'enabled') });
+    }
+    if (missing.size) throw new WriteError('Lengkapi tanggal untuk semua transaksi.');
+    for (const row of updates) {
+      await tx.transaksi.update({ where: { id: row.id }, data: { tanggal: row.tanggal } });
+    }
+  }
+  if (!Object.keys(data).length) throw new WriteError('Tidak ada perubahan invoice.');
+  const updated = await tx.invoice.update({ where: { id }, data, include: detailInclude });
+  return invoiceDetail(updated);
+}));
 
-// =============================================================================
-// TRASH ENDPOINTS
-// =============================================================================
+router.delete('/:id', (req, res) => write(res, async tx => {
+  const id = integer(req.params.id, 'ID invoice', 1);
+  await lockInvoice(tx, id);
+  await tx.invoice.update({ where: { id }, data: { deletedAt: new Date() } });
+  return { message: 'Invoice dipindahkan ke Sampah.' };
+}));
 
 // GET /api/invoice/trash - Get all soft-deleted invoices
 router.get('/trash/list', async (req: Request, res: Response) => {
@@ -598,81 +302,18 @@ router.get('/trash/list', async (req: Request, res: Response) => {
   }
 });
 
-// POST /api/invoice/:id/restore - Restore invoice from trash
-router.post('/:id/restore', async (req: Request, res: Response) => {
-  try {
-    const { id } = req.params;
-    const invoiceId = parseInt(id, 10);
+router.post('/:id/restore', (req, res) => write(res, async tx => {
+  const id = integer(req.params.id, 'ID invoice', 1);
+  await lockInvoice(tx, id, true);
+  await tx.invoice.update({ where: { id }, data: { deletedAt: null } });
+  return { message: 'Invoice dipulihkan.' };
+}));
 
-    if (isNaN(invoiceId)) {
-      res.status(400).json({ error: 'Invalid invoice ID' });
-      return;
-    }
-
-    // Check if invoice exists and is soft-deleted
-    const existing = await prisma.invoice.findUnique({
-      where: { id: invoiceId },
-    });
-
-    if (!existing) {
-      res.status(404).json({ error: 'Invoice not found' });
-      return;
-    }
-
-    if (existing.deletedAt === null) {
-      res.status(400).json({ error: 'Invoice is not in trash' });
-      return;
-    }
-
-    // Restore: clear deletedAt
-    await prisma.invoice.update({
-      where: { id: invoiceId },
-      data: { deletedAt: null },
-    });
-
-    res.json({ message: 'Invoice restored successfully' });
-  } catch (error) {
-    console.error('Error restoring invoice:', error);
-    res.status(500).json({ error: 'Failed to restore invoice' });
-  }
-});
-
-// DELETE /api/invoice/:id/permanent - Permanently delete invoice from trash
-router.delete('/:id/permanent', async (req: Request, res: Response) => {
-  try {
-    const { id } = req.params;
-    const invoiceId = parseInt(id, 10);
-
-    if (isNaN(invoiceId)) {
-      res.status(400).json({ error: 'Invalid invoice ID' });
-      return;
-    }
-
-    // Check if invoice exists and is soft-deleted
-    const existing = await prisma.invoice.findUnique({
-      where: { id: invoiceId },
-    });
-
-    if (!existing) {
-      res.status(404).json({ error: 'Invoice not found' });
-      return;
-    }
-
-    if (existing.deletedAt === null) {
-      res.status(400).json({ error: 'Invoice must be in trash before permanent deletion. Move to trash first.' });
-      return;
-    }
-
-    // Permanent delete (cascade will delete transactions)
-    await prisma.invoice.delete({
-      where: { id: invoiceId },
-    });
-
-    res.json({ message: 'Invoice permanently deleted' });
-  } catch (error) {
-    console.error('Error permanently deleting invoice:', error);
-    res.status(500).json({ error: 'Failed to permanently delete invoice' });
-  }
-});
+router.delete('/:id/permanent', (req, res) => write(res, async tx => {
+  const id = integer(req.params.id, 'ID invoice', 1);
+  await lockInvoice(tx, id, true);
+  await tx.invoice.delete({ where: { id } });
+  return { message: 'Invoice dihapus permanen.' };
+}));
 
 export default router;
