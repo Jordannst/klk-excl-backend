@@ -9,7 +9,7 @@ import {
   LOCKOUT_CONFIG,
   TokenPayload,
 } from '../utils/auth';
-import { loginRateLimiter } from '../middleware/rateLimit';
+import { loginRateLimiter, resetPasswordRateLimiter } from '../middleware/rateLimit';
 
 const router = Router();
 
@@ -261,7 +261,7 @@ router.get('/me', async (req: Request, res: Response) => {
  * POST /api/auth/reset-password
  * Reset password using secret key
  */
-router.post('/reset-password', async (req: Request, res: Response) => {
+router.post('/reset-password', resetPasswordRateLimiter, async (req: Request, res: Response) => {
   try {
     const { secretKey, newPassword, confirmed } = req.body ?? {};
 

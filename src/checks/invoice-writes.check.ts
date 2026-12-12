@@ -73,6 +73,19 @@ export async function checkInvoiceWrites(prisma: PrismaClient, api: string, ids:
   assert.equal((await enable(missing.id)).status, 200);
   assert.equal((await get(first.id)).dateMode, 'enabled');
 
+  const settings = { dateMode: 'hidden-column', showKeteranganColumn: false };
+  assert.equal((await request(route, 'PUT', settings)).status, 200);
+  const configured = await get(first.id);
+  assert.equal((await append({
+    title: configured.title, expectedVersion: configured.version, transactions: [{ ...row('F'), tanggal: null }],
+  })).status, 200);
+  const appended = await get(first.id);
+  assert.equal(appended.dateMode, settings.dateMode);
+  assert.equal(appended.showKeteranganColumn, settings.showKeteranganColumn);
+  const addedRow = appended.transactions[configured.count];
+  assert.equal(addedRow.noResi, 'F');
+  assert.equal(addedRow.tanggal, null);
+
   const large = await create(row('X', 200000000), row('Y', 200000000));
   assert.equal((await edit(large.transactions[0], { tarif: 240000000 })).status, 400);
   assert.deepEqual(await get(large.id), large, 'an overflowing aggregate must roll the row back');

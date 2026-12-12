@@ -14,6 +14,16 @@ export const loginRateLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+export const resetPasswordRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: {
+    error: 'Terlalu banyak permintaan reset password. Coba lagi dalam 15 menit.',
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
 /**
  * General API rate limiter
  * Max 100 requests per minute per IP

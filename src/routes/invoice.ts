@@ -188,7 +188,7 @@ function parseBatch(body: Request['body']) {
 router.post('/', (req, res) => write(res, async tx => {
   const { transactions, ...data } = parseBatch(req.body);
   const invoice = await tx.invoice.create({
-    data: { ...data, count: transactions.length, transactions: { create: transactions } },
+    data: { ...data, count: transactions.length, transactions: { createMany: { data: transactions } } },
     include: detailInclude,
   });
   return invoiceDetail(invoice);
@@ -203,9 +203,10 @@ async function activeDetail(tx: Prisma.TransactionClient, id: number) {
 // a successful append after a lost response.
 router.post('/:id/append', (req, res) => write(res, async tx => {
   const id = integer(req.params.id, 'ID invoice', 1);
-  const batch = parseBatch(req.body);
   const current = await activeDetail(tx, id);
-  checkVersion(req.body.expectedVersion, invoiceDetail(current).version);
+  const { dateMode, showKeteranganColumn, version } = invoiceDetail(current);
+  const batch = parseBatch({ dateMode, showKeteranganColumn, ...req.body });
+  checkVersion(req.body.expectedVersion, version);
   if (batch.dateMode === 'enabled' && current.transactions.some(row => !row.tanggal)) {
     throw new WriteError('Lengkapi tanggal transaksi lama di detail invoice terlebih dahulu.');
   }

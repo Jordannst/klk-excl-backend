@@ -21,7 +21,7 @@ export class WriteError extends Error {
 
 export async function write<T>(res: Response, action: (tx: Tx) => Promise<T>, status = 200) {
   try {
-    const result = await prisma.$transaction(action);
+    const result = await prisma.$transaction(action, { maxWait: 5000, timeout: 20000 });
     res.status(status).json(result);
   } catch (error) {
     if (error instanceof WriteError) {
